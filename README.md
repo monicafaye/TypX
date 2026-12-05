@@ -423,8 +423,8 @@ Inside TypX, press `Ctrl+E` and run `help` or open a specific topic:
 
 ## Architecture and contributing
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) describes the system diagram, package layout, and subsystem designs, including the concealment coordinate mapper, `tinymist` JSON-RPC client, Kitty and Sixel preview renderer, Template Gallery, and incremental outline parser.
-- [AGENTS.md](AGENTS.md) lists build and test commands (`go generate ./runtime`, `go test ./...`, `CGO_ENABLED=1 go test -race ./...`) and architectural invariants.
+- [tests/arch/arch_test.go](tests/arch/arch_test.go) enforces package import boundaries, startup/teardown call ordering, subprocess stdio isolation, and context cancellation checks on every `go test ./...` run.
+- [AGENTS.md](AGENTS.md) lists build and test commands (`go generate ./runtime`, `go test ./...`, `CGO_ENABLED=1 go test -race ./...`) and runtime constraints not enforced by tests.
 
 ---
 

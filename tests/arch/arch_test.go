@@ -5,7 +5,9 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -315,6 +317,30 @@ func TestCancelNotCalledBeforeCtxErr(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("walk %s: %v", sub, err)
+		}
+	}
+}
+
+var mdLinkRe = regexp.MustCompile(`\]\(([^)#]+)\)`)
+
+// TestNoBrokenLocalDocLinks verifies local file links in AGENTS.md and README.md resolve on disk.
+func TestNoBrokenLocalDocLinks(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	for _, doc := range []string{"AGENTS.md", "README.md"} {
+		data, err := os.ReadFile(filepath.Join(root, doc))
+		if err != nil {
+			t.Fatalf("read %s: %v", doc, err)
+		}
+		for _, m := range mdLinkRe.FindAllStringSubmatch(string(data), -1) {
+			target := strings.TrimSpace(m[1])
+			if target == "" || strings.Contains(target, "://") || strings.HasPrefix(target, "mailto:") {
+				continue
+			}
+			full := filepath.Join(root, filepath.FromSlash(target))
+			if _, err := os.Stat(full); err != nil {
+				t.Errorf("%s: broken local link %q (%v)", doc, target, err)
+			}
 		}
 	}
 }
