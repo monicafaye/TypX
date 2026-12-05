@@ -25,7 +25,9 @@ jobs:
       - name: Generate runtime headers
         run: go generate ./runtime
 
-      - name: Build
+      - name: Build (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: 0
         run: go build -trimpath ./cmd/typx
 
       - name: Test

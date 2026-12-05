@@ -1,6 +1,11 @@
 package conceal
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/monicafaye/TypX/internal/typst"
+)
 
 func TestSymbolCatalogCoverageAndCategories(t *testing.T) {
 	cat := SymbolCatalog()
@@ -84,5 +89,29 @@ func TestSymbolCatalogDefensiveCopy(t *testing.T) {
 	second := SymbolCatalog()
 	if second[0].Name != origName || second[0].Glyph != origGlyph {
 		t.Fatalf("SymbolCatalog() shared backing array: got %+v, want Name=%q Glyph=%q", second[0], origName, origGlyph)
+	}
+}
+
+func TestDottedSymbolsNotSplitByPrefix(t *testing.T) {
+	t.Parallel()
+	for _, sym := range SymbolCatalog() {
+		if !strings.Contains(sym.Name, ".") {
+			continue
+		}
+		line := []byte("$a " + sym.Name + " b$")
+		_, mathSpans := typst.ScanLineState(typst.LineState{}, line)
+		lv := ScanLine(line, typst.LineState{}, mathSpans, nil)
+		sp, ok := lv.SpanAtBufCol(3)
+		if !ok {
+			t.Errorf("dotted symbol %q was not concealed in %q", sym.Name, string(line))
+			continue
+		}
+		wantEnd := 3 + len(sym.Name)
+		if sp.BufStart != 3 || sp.BufEnd != wantEnd {
+			t.Errorf("dotted symbol %q split at [%d:%d], want [%d:%d]", sym.Name, sp.BufStart, sp.BufEnd, 3, wantEnd)
+		}
+		if sp.Glyph != sym.Glyph {
+			t.Errorf("dotted symbol %q concealed to %q, want %q", sym.Name, sp.Glyph, sym.Glyph)
+		}
 	}
 }
