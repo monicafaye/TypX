@@ -834,8 +834,28 @@ function new_dir(bp, args)
 	create_filedir(dir_name, true)
 end
 
+-- Returns the directory containing the pane's open document, or os.Getwd() as fallback.
+local function get_document_dir(pane)
+	if pane ~= nil and pane.Buf ~= nil and not pane.Buf.Type.Scratch and pane.Buf.Path ~= "" then
+		local doc_path = pane.Buf.AbsPath
+		if doc_path == nil or doc_path == "" then
+			doc_path = pane.Buf.Path
+		end
+		local dir = filepath.Dir(doc_path)
+		if dir ~= "" then
+			local info, err = os.Stat(dir)
+			if err == nil and info ~= nil and info:IsDir() then
+				return dir
+			end
+		end
+	end
+	local wd = os.Getwd()
+	return wd
+end
+
 -- open_tree sets up the view
 local function open_tree()
+	local start_dir = get_document_dir(micro.CurPane())
 	-- Open a new Vsplit (on the very left)
 	micro.CurPane():VSplitIndex(buffer.NewBuffer("", "filemanager"), false)
 	-- Save the new view so we can access it later
@@ -859,7 +879,7 @@ local function open_tree()
 	tree_view.Buf:SetOptionNative("scrollbar", false)
 
 	-- Fill the scanlist, and then print its contents to tree_view
-	update_current_dir(os.Getwd())
+	update_current_dir(start_dir)
 end
 
 -- close_tree will close the tree plugin view and release memory.

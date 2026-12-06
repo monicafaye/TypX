@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/go-errors/errors"
@@ -350,6 +351,51 @@ func TestDoEventDrainsUIQueue(t *testing.T) {
 	})
 	DoEvent()
 	assert.True(t, ran, "DoEvent must drain callbacks enqueued via action.EnqueueUI")
+}
+
+func TestFileManagerOpensDocumentDir(t *testing.T) {
+	docDir := filepath.Join(t.TempDir(), "nested", "project")
+	if err := os.MkdirAll(docDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	docPath := filepath.Join(docDir, "main.typ")
+	siblingPath := filepath.Join(docDir, "chapter.typ")
+	if err := os.WriteFile(docPath, []byte("= Hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingPath, []byte("= Chapter 1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var err error
+	sim, err = startup([]string{docPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	action.MainTab().CurPane().HandleCommand("tree")
+	treePane := action.MainTab().CurPane()
+	assert.Equal(t, "filemanager", treePane.Buf.Path)
+	assert.Equal(t, docDir, string(treePane.Buf.LineBytes(0)))
+	content := string(treePane.Buf.Bytes())
+	assert.Contains(t, content, "main.typ")
+	assert.Contains(t, content, "chapter.typ")
+
+	// Close the tree, switch to an untitled buffer, and verify fallback to cwd.
+	treePane.HandleCommand("tree")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	action.MainTab().CurPane().OpenBuffer(buffer.NewBufferFromString("", "", buffer.BTDefault))
+	action.MainTab().CurPane().HandleCommand("tree")
+	treePane = action.MainTab().CurPane()
+	assert.Equal(t, "filemanager", treePane.Buf.Path)
+	assert.Equal(t, wd, string(treePane.Buf.LineBytes(0)))
+
+	// Close the tree so Lua plugin state does not leak to subsequent tests.
+	treePane.HandleCommand("tree")
 }
 
 func TestMultiCursor(t *testing.T) {
