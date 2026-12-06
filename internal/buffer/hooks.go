@@ -145,11 +145,83 @@ func (b *Buffer) IsTypst() bool {
 	return ok && ft == "typst"
 }
 
+const editRingSize = 32
+
+type editRange struct {
+	version    uint64
+	startLine  int
+	endLine    int
+	sameLineCt bool
+}
+
+// DirtyRangeSince returns the minimal line range modified between lastVer and
+// the current buffer version curVer.
+//   - If curVer == lastVer: ok is true and startLine == -1 (no changes).
+//   - If ok is true and startLine >= 0: lines [0, startLine) are unchanged.
+//     When sameLineCount is also true, the total line count did not change on
+//     any edit since lastVer and only lines [startLine, endLine] were touched.
+//   - If ok is false (more than editRingSize edits or unknown history), callers
+//     must fall back to a full rebuild from line 0.
+func (b *SharedBuffer) DirtyRangeSince(lastVer uint64) (curVer uint64, startLine, endLine int, sameLineCount, ok bool) {
+	if b == nil {
+		return 0, 0, 0, false, false
+	}
+	b.editMu.Lock()
+	defer b.editMu.Unlock()
+
+	curVer = b.version.Load()
+	if curVer == lastVer {
+		return curVer, -1, -1, true, true
+	}
+	if curVer < lastVer || curVer-lastVer > editRingSize {
+		return curVer, 0, 0, false, false
+	}
+	minStart := int(^uint(0) >> 1)
+	maxEnd := -1
+	allSame := true
+	for v := lastVer + 1; v <= curVer; v++ {
+		e := b.editRing[v%editRingSize]
+		if e.version != v {
+			return curVer, 0, 0, false, false
+		}
+		if e.startLine < minStart {
+			minStart = e.startLine
+		}
+		if e.endLine > maxEnd {
+			maxEnd = e.endLine
+		}
+		if !e.sameLineCt {
+			allSame = false
+		}
+	}
+	return curVer, minStart, maxEnd, allSame, true
+}
+
 func (b *SharedBuffer) recordChange(startLine int) {
+	b.recordChangeRange(startLine, startLine)
+}
+
+func (b *SharedBuffer) recordChangeRange(startLine, endLine int) {
 	if startLine < 0 {
 		startLine = 0
 	}
-	b.version.Add(1)
+	if endLine < startLine {
+		endLine = startLine
+	}
+	nLines := len(b.lines)
+	b.editMu.Lock()
+	newVer := b.version.Add(1)
+	sameCt := b.hasLineCount && b.lastLineCount == nLines
+	b.lastLineCount = nLines
+	b.hasLineCount = true
+	b.editRing[newVer%editRingSize] = editRange{
+		version:    newVer,
+		startLine:  startLine,
+		endLine:    endLine,
+		sameLineCt: sameCt,
+	}
+	b.editMu.Unlock()
+
 	for _, buf := range OpenBuffers {
 		if buf == nil || buf.closed || buf.SharedBuffer != b {
 			continue

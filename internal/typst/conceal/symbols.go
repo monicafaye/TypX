@@ -3,6 +3,7 @@ package conceal
 import (
 	"sort"
 
+	runewidth "github.com/mattn/go-runewidth"
 	"github.com/monicafaye/TypX/internal/util"
 )
 
@@ -300,18 +301,23 @@ type symbolEntry struct {
 	pattern      string
 	runes        []rune
 	glyph        rune
+	width        int
 	wordBoundary bool
 }
 
 var (
-	mathBuckets   map[rune][]symbolEntry
-	superMap      map[rune]rune
-	subMap        map[rune]rune
-	superParenMap map[rune]rune
-	subParenMap   map[rune]rune
-	bbMap         map[rune]rune
-	calMap        map[rune]rune
-	symbolCatalog []CatalogSymbol
+	mathBuckets      map[rune][]symbolEntry
+	mathASCIIBuckets [128][]symbolEntry
+	superMap         map[rune]rune
+	subMap           map[rune]rune
+	superParenMap    map[rune]rune
+	subParenMap      map[rune]rune
+	bbMap            map[rune]rune
+	calMap           map[rune]rune
+	symbolCatalog    []CatalogSymbol
+	emDashWidth      int
+	enDashWidth      int
+	ellipsisWidth    int
 )
 
 func isIdentifierSymbol(pattern string) bool {
@@ -370,7 +376,19 @@ var operatorCategory = map[string]string{
 	"Re": "operators", "Im": "operators",
 }
 
+func glyphDisplayWidth(g rune) int {
+	w := runewidth.RuneWidth(g)
+	if w <= 0 {
+		return 1
+	}
+	return w
+}
+
 func init() {
+	emDashWidth = glyphDisplayWidth('—')
+	enDashWidth = glyphDisplayWidth('–')
+	ellipsisWidth = glyphDisplayWidth('…')
+
 	mathBuckets = make(map[rune][]symbolEntry)
 	addMathRules := func(rules []SymbolRule) {
 		for _, rule := range rules {
@@ -383,6 +401,7 @@ func init() {
 				pattern:      rule.Pattern,
 				runes:        rs,
 				glyph:        rule.Glyph,
+				width:        glyphDisplayWidth(rule.Glyph),
 				wordBoundary: wb,
 			}
 			mathBuckets[rs[0]] = append(mathBuckets[rs[0]], entry)
@@ -402,6 +421,9 @@ func init() {
 			return list[i].pattern < list[j].pattern
 		})
 		mathBuckets[first] = list
+		if first >= 0 && first < 128 {
+			mathASCIIBuckets[first] = list
+		}
 	}
 
 	superMap = make(map[rune]rune, len(Superscripts))

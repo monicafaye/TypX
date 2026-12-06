@@ -15,16 +15,30 @@ type Group uint8
 // Groups contains all of the groups that are defined
 // You can access them in the map via their string name
 var Groups map[string]Group
+var groupNames [256]string
 var numGroups Group
 
 // String returns the group name attached to the specific group
 func (g Group) String() string {
+	if s := groupNames[g]; s != "" {
+		return s
+	}
 	for k, v := range Groups {
 		if v == g {
 			return k
 		}
 	}
 	return ""
+}
+
+func registerGroup(name string) Group {
+	if g, ok := Groups[name]; ok {
+		return g
+	}
+	numGroups++
+	Groups[name] = numGroups
+	groupNames[numGroups] = name
+	return numGroups
 }
 
 // A Def is a full syntax definition for a language
@@ -61,8 +75,9 @@ type File struct {
 // It has a group that the rule belongs to, as well as
 // the regular expression to match the pattern
 type pattern struct {
-	group Group
-	regex *regexp.Regexp
+	group  Group
+	regex  *regexp.Regexp
+	filter regexFilter
 }
 
 // rules defines which patterns and regions can be used to highlight
@@ -79,13 +94,16 @@ type rules struct {
 // region and also rules from the above region do not match inside this region
 // Note that a region may contain more regions
 type region struct {
-	group      Group
-	limitGroup Group
-	parent     *region
-	start      *regexp.Regexp
-	end        *regexp.Regexp
-	skip       *regexp.Regexp
-	rules      *rules
+	group       Group
+	limitGroup  Group
+	parent      *region
+	start       *regexp.Regexp
+	end         *regexp.Regexp
+	skip        *regexp.Regexp
+	startFilter regexFilter
+	endFilter   regexFilter
+	skipFilter  regexFilter
+	rules       *rules
 }
 
 func init() {
@@ -368,13 +386,12 @@ func parseRules(input []any, curRegion *region) (ru *rules, err error) {
 						return nil, err
 					}
 
-					groupStr := group.(string)
-					if _, ok := Groups[groupStr]; !ok {
-						numGroups++
-						Groups[groupStr] = numGroups
-					}
-					groupNum := Groups[groupStr]
-					ru.patterns = append(ru.patterns, &pattern{groupNum, r})
+					groupNum := registerGroup(group.(string))
+					ru.patterns = append(ru.patterns, &pattern{
+						group:  groupNum,
+						regex:  r,
+						filter: buildRegexFilter(object),
+					})
 				}
 			case map[any]any:
 				// region
@@ -404,11 +421,7 @@ func parseRegion(group string, regionInfo map[any]any, prevRegion *region) (r *r
 	}()
 
 	r = new(region)
-	if _, ok := Groups[group]; !ok {
-		numGroups++
-		Groups[group] = numGroups
-	}
-	groupNum := Groups[group]
+	groupNum := registerGroup(group)
 	r.group = groupNum
 	r.parent = prevRegion
 
@@ -423,6 +436,7 @@ func parseRegion(group string, regionInfo map[any]any, prevRegion *region) (r *r
 		if err != nil {
 			return nil, err
 		}
+		r.startFilter = buildRegexFilter(start)
 	} else {
 		return nil, fmt.Errorf("Missing start in %s", group)
 	}
@@ -438,6 +452,7 @@ func parseRegion(group string, regionInfo map[any]any, prevRegion *region) (r *r
 		if err != nil {
 			return nil, err
 		}
+		r.endFilter = buildRegexFilter(end)
 	} else {
 		return nil, fmt.Errorf("Missing end in %s", group)
 	}
@@ -453,6 +468,7 @@ func parseRegion(group string, regionInfo map[any]any, prevRegion *region) (r *r
 		if err != nil {
 			return nil, err
 		}
+		r.skipFilter = buildRegexFilter(skip)
 	}
 
 	// limit-color is optional
@@ -462,16 +478,7 @@ func parseRegion(group string, regionInfo map[any]any, prevRegion *region) (r *r
 			return nil, fmt.Errorf("Empty limit-group in %s", group)
 		}
 
-		if _, ok := Groups[groupStr]; !ok {
-			numGroups++
-			Groups[groupStr] = numGroups
-		}
-		groupNum := Groups[groupStr]
-		r.limitGroup = groupNum
-
-		if err != nil {
-			return nil, err
-		}
+		r.limitGroup = registerGroup(groupStr)
 	} else {
 		r.limitGroup = r.group
 	}

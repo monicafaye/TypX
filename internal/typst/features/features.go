@@ -29,8 +29,8 @@ var (
 	initOnce sync.Once
 
 	statusCacheMu sync.Mutex
-	wordCache     = make(map[*buffer.SharedBuffer]wordCacheEntry)
-	modeCache     = make(map[*buffer.SharedBuffer]modeCacheEntry)
+	wordCache     = make(map[*buffer.SharedBuffer]*wordCacheEntry)
+	modeCache     = make(map[*buffer.SharedBuffer]*modeCacheEntry)
 
 	offlineCiteMu              sync.Mutex
 	offlineCiteSessions        = make(map[*buffer.SharedBuffer]*offlineCiteSession)
@@ -46,8 +46,9 @@ type offlineCiteSession struct {
 }
 
 type wordCacheEntry struct {
-	version uint64
-	words   int
+	version   uint64
+	words     int
+	lineWords []int
 }
 
 type modeCacheEntry struct {
@@ -79,13 +80,10 @@ func (cacheEvictObserver) OnBufferClose(b *buffer.Buffer) {
 // action.InitBindings, action.InitCommands, and LoadInput.
 func Init() {
 	initOnce.Do(func() {
-		// 1. Wire internal/typst.DetectModeAt as the canonical mode detector for shortcuts.
-		shortcuts.SetModeDetector(func(lines [][]byte, line, runeCol int) shortcuts.Mode {
-			charCol := runeCol
-			if line >= 0 && line < len(lines) {
-				charCol = runeColToCharCol(lines[line], runeCol)
-			}
-			return shortcuts.Mode(typst.DetectModeAt(typst.SliceSource(lines), line, charCol))
+		// 1. Wire cached buffer-level mode detection into shortcuts so smart pairs
+		// and actions reuse the incremental LineState prefix cache.
+		shortcuts.SetBufferModeDetector(func(b *buffer.Buffer, loc buffer.Loc) shortcuts.Mode {
+			return shortcuts.Mode(detectBufferModeAt(b, loc))
 		})
 
 		// 2. Register concealment toggle action, :conceal command, and Alt-c binding.
@@ -537,27 +535,65 @@ func detectBufferModeAt(b *buffer.Buffer, loc buffer.Loc) typst.Mode {
 		return typst.ModeMarkup
 	}
 	ver := b.Version()
-	var states []typst.LineState
+	nLines := b.LinesNum()
+	var entry *modeCacheEntry
 	if b.SharedBuffer != nil {
 		statusCacheMu.Lock()
-		if entry, ok := modeCache[b.SharedBuffer]; ok && entry.version == ver {
-			if entry.line == loc.Y && entry.col == loc.X {
-				statusCacheMu.Unlock()
-				return entry.mode
-			}
-			states = entry.states
+		defer statusCacheMu.Unlock()
+		entry = modeCache[b.SharedBuffer]
+		if entry != nil && entry.version == ver && entry.line == loc.Y && entry.col == loc.X {
+			return entry.mode
 		}
-		statusCacheMu.Unlock()
+	}
+
+	var states []typst.LineState
+	if entry != nil {
+		states = entry.states
+		if entry.version != ver {
+			if b.SharedBuffer != nil && len(states) > 0 {
+				curVer, startLine, endLine, sameLineCount, ok := b.SharedBuffer.DirtyRangeSince(entry.version)
+				if ok && curVer == ver {
+					if startLine >= 0 {
+						if sameLineCount {
+							if startLine < len(states) {
+								idx := startLine
+								for idx+1 < len(states) && idx < nLines {
+									next := typst.AdvanceLineState(states[idx], b.LineBytes(idx))
+									changed := next != states[idx+1]
+									states[idx+1] = next
+									if idx >= endLine && !changed {
+										break
+									}
+									idx++
+								}
+							}
+						} else {
+							keep := startLine + 1
+							if keep < 1 {
+								keep = 1
+							}
+							if keep < len(states) {
+								states = states[:keep]
+							}
+						}
+					}
+				} else {
+					states = states[:0]
+				}
+			} else {
+				states = states[:0]
+			}
+		}
 	}
 
 	var m typst.Mode
-	if loc.Y >= 0 && loc.Y < b.LinesNum() {
+	if loc.Y >= 0 && loc.Y < nLines {
 		if len(states) == 0 {
 			states = append(states, typst.LineState{})
 		}
 		for len(states) <= loc.Y {
 			idx := len(states) - 1
-			next, _ := typst.ScanLineState(states[idx], b.LineBytes(idx))
+			next := typst.AdvanceLineState(states[idx], b.LineBytes(idx))
 			states = append(states, next)
 		}
 		m = typst.DetectModeAtLine(states[loc.Y], b.LineBytes(loc.Y), loc.X)
@@ -566,18 +602,18 @@ func detectBufferModeAt(b *buffer.Buffer, loc buffer.Loc) typst.Mode {
 	}
 
 	if b.SharedBuffer != nil {
-		statusCacheMu.Lock()
 		if len(modeCache) >= 32 {
-			modeCache = make(map[*buffer.SharedBuffer]modeCacheEntry)
+			modeCache = make(map[*buffer.SharedBuffer]*modeCacheEntry)
 		}
-		modeCache[b.SharedBuffer] = modeCacheEntry{
-			version: ver,
-			line:    loc.Y,
-			col:     loc.X,
-			mode:    m,
-			states:  states,
+		if entry == nil {
+			entry = &modeCacheEntry{}
 		}
-		statusCacheMu.Unlock()
+		entry.version = ver
+		entry.line = loc.Y
+		entry.col = loc.X
+		entry.mode = m
+		entry.states = states
+		modeCache[b.SharedBuffer] = entry
 	}
 	return m
 }
@@ -868,27 +904,77 @@ func wordCountStatusInfo(b *buffer.Buffer) string {
 		return ""
 	}
 	ver := b.Version()
+	var entry *wordCacheEntry
 	if b.SharedBuffer != nil {
 		statusCacheMu.Lock()
-		if entry, ok := wordCache[b.SharedBuffer]; ok && entry.version == ver {
-			statusCacheMu.Unlock()
+		defer statusCacheMu.Unlock()
+		entry = wordCache[b.SharedBuffer]
+		if entry != nil && entry.version == ver {
 			return formatWordCount(entry.words)
 		}
-		statusCacheMu.Unlock()
 	}
 
-	count := countBufferWords(b)
+	nLines := b.LinesNum()
+	var count int
+	var lineWords []int
+
+	if entry != nil && b.SharedBuffer != nil && len(entry.lineWords) > 0 {
+		curVer, startLine, endLine, sameLineCount, ok := b.SharedBuffer.DirtyRangeSince(entry.version)
+		if ok && curVer == ver && startLine >= 0 {
+			lineWords = entry.lineWords
+			count = entry.words
+			if sameLineCount && len(lineWords) == nLines {
+				if endLine >= nLines {
+					endLine = nLines - 1
+				}
+				for i := startLine; i <= endLine; i++ {
+					nw := countLineWords(b.LineBytes(i))
+					count += nw - lineWords[i]
+					lineWords[i] = nw
+				}
+			} else {
+				if startLine > len(lineWords) {
+					startLine = len(lineWords)
+				}
+				for i := startLine; i < len(lineWords); i++ {
+					count -= lineWords[i]
+				}
+				if cap(lineWords) < nLines {
+					next := make([]int, nLines)
+					copy(next, lineWords[:startLine])
+					lineWords = next
+				} else {
+					lineWords = lineWords[:nLines]
+				}
+				for i := startLine; i < nLines; i++ {
+					nw := countLineWords(b.LineBytes(i))
+					lineWords[i] = nw
+					count += nw
+				}
+			}
+		}
+	}
+
+	if lineWords == nil {
+		lineWords = make([]int, nLines)
+		for i := 0; i < nLines; i++ {
+			nw := countLineWords(b.LineBytes(i))
+			lineWords[i] = nw
+			count += nw
+		}
+	}
 
 	if b.SharedBuffer != nil {
-		statusCacheMu.Lock()
 		if len(wordCache) >= 32 {
-			wordCache = make(map[*buffer.SharedBuffer]wordCacheEntry)
+			wordCache = make(map[*buffer.SharedBuffer]*wordCacheEntry)
 		}
-		wordCache[b.SharedBuffer] = wordCacheEntry{
-			version: ver,
-			words:   count,
+		if entry == nil {
+			entry = &wordCacheEntry{}
 		}
-		statusCacheMu.Unlock()
+		entry.version = ver
+		entry.words = count
+		entry.lineWords = lineWords
+		wordCache[b.SharedBuffer] = entry
 	}
 	return formatWordCount(count)
 }
@@ -900,22 +986,39 @@ func formatWordCount(n int) string {
 	return fmt.Sprintf("%d words | ", n)
 }
 
-func countBufferWords(b *buffer.Buffer) int {
+func countLineWords(line []byte) int {
 	total := 0
-	lines := b.LinesNum()
-	for i := 0; i < lines; i++ {
-		line := b.LineBytes(i)
-		inWord := false
-		for len(line) > 0 {
-			r, sz := utf8.DecodeRune(line)
-			line = line[sz:]
-			if unicode.IsSpace(r) {
+	inWord := false
+	n := len(line)
+	for i := 0; i < n; {
+		b := line[i]
+		if b < utf8.RuneSelf {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
 				inWord = false
 			} else if !inWord {
 				inWord = true
 				total++
 			}
+			i++
+			continue
 		}
+		r, sz := utf8.DecodeRune(line[i:])
+		i += sz
+		if unicode.IsSpace(r) {
+			inWord = false
+		} else if !inWord {
+			inWord = true
+			total++
+		}
+	}
+	return total
+}
+
+func countBufferWords(b *buffer.Buffer) int {
+	total := 0
+	lines := b.LinesNum()
+	for i := 0; i < lines; i++ {
+		total += countLineWords(b.LineBytes(i))
 	}
 	return total
 }

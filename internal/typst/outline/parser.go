@@ -107,12 +107,22 @@ type cachedLine struct {
 	spanEndLine   int
 }
 
+var outlineMarkupSpecial [256]bool
+
+func init() {
+	for _, b := range []byte{'/', '\\', '`', '$', '"', '#', '<'} {
+		outlineMarkupSpecial[b] = true
+	}
+}
+
 // IncrementalParser caches per-line lexical state and extracted items so buffer
 // edits only re-scan from the earliest affected line forward.
 type IncrementalParser struct {
-	lines    []cachedLine
-	lastOpts ParseOptions
-	valid    bool
+	lines       []cachedLine
+	lastOpts    ParseOptions
+	valid       bool
+	cachedItems []Item
+	itemsValid  bool
 }
 
 // NewIncrementalParser returns a fresh IncrementalParser.
@@ -124,6 +134,32 @@ func NewIncrementalParser() *IncrementalParser {
 func (p *IncrementalParser) Reset() {
 	p.lines = nil
 	p.valid = false
+	p.cachedItems = nil
+	p.itemsValid = false
+}
+
+func itemsEqual(a, b []Item) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func labelPosEqual(a, b []labelPos) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Parse performs a full stateless parse of src and returns all outline items in
@@ -194,6 +230,7 @@ func (p *IncrementalParser) Update(src typst.LineSource, startLine int, opts Par
 			copy(next[:reparseFrom], p.lines[:reparseFrom])
 		}
 		p.lines = next
+		p.itemsValid = false
 	}
 
 	var st lexState
@@ -201,16 +238,23 @@ func (p *IncrementalParser) Update(src typst.LineSource, startLine int, opts Par
 		st = p.lines[reparseFrom-1].endState
 	}
 
+	itemsDirty := !sameLineCount || !p.itemsValid
 	for lineIdx := reparseFrom; lineIdx < n; lineIdx++ {
-		prevEnd := p.lines[lineIdx].endState
+		prev := p.lines[lineIdx]
 		cl := scanOutlineLine(src, lineIdx, st, opts)
 		p.lines[lineIdx] = cl
 		st = cl.endState
 
+		if !itemsDirty {
+			if !itemsEqual(prev.items, cl.items) || !labelPosEqual(prev.attachedLabel, cl.attachedLabel) {
+				itemsDirty = true
+			}
+		}
+
 		// When the total line count is unchanged and we are past startLine,
 		// once lexical state converges and we're not inside a multi-line scan
 		// crossing lineIdx, remaining cached lines are guaranteed valid.
-		if sameLineCount && lineIdx >= startLine && cl.endState == prevEnd && cl.spanEndLine <= lineIdx {
+		if sameLineCount && lineIdx >= startLine && cl.endState == prev.endState && cl.spanEndLine <= lineIdx {
 			break
 		}
 	}
@@ -218,25 +262,52 @@ func (p *IncrementalParser) Update(src typst.LineSource, startLine int, opts Par
 	p.lastOpts = opts
 	p.valid = true
 
-	return p.assemble(opts)
+	if !itemsDirty && p.itemsValid {
+		if len(p.cachedItems) == 0 {
+			return nil
+		}
+		out := make([]Item, len(p.cachedItems))
+		copy(out, p.cachedItems)
+		return out
+	}
+
+	out := p.assemble(opts)
+	if len(out) == 0 {
+		p.cachedItems = nil
+	} else {
+		p.cachedItems = make([]Item, len(out))
+		copy(p.cachedItems, out)
+	}
+	p.itemsValid = true
+	return out
 }
 
 func (p *IncrementalParser) assemble(opts ParseOptions) []Item {
 	var attached map[labelPos]bool
-	if opts.IncludeLabels {
-		for _, cl := range p.lines {
+	totalItems := 0
+	for i := range p.lines {
+		cl := &p.lines[i]
+		totalItems += len(cl.items)
+		if opts.IncludeLabels && len(cl.attachedLabel) > 0 {
+			if attached == nil {
+				attached = make(map[labelPos]bool)
+			}
 			for _, pos := range cl.attachedLabel {
-				if attached == nil {
-					attached = make(map[labelPos]bool)
-				}
 				attached[pos] = true
 			}
 		}
 	}
 
-	var out []Item
-	for _, cl := range p.lines {
-		for _, it := range cl.items {
+	if totalItems == 0 {
+		return nil
+	}
+	out := make([]Item, 0, totalItems)
+	for i := range p.lines {
+		items := p.lines[i].items
+		if len(items) == 0 {
+			continue
+		}
+		for _, it := range items {
 			if it.Kind == KindLabel && attached != nil && attached[labelPos{line: it.Line, col: it.Column}] {
 				continue
 			}
@@ -329,8 +400,30 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 	inString := false
 	i := 0
 	col := 0
+	lineLen := len(line)
 
-	for i < len(line) {
+	for i < lineLen {
+		// Fast skip over ordinary ASCII bytes in normal markup mode.
+		if !st.inRaw && st.commentDepth == 0 && !inString && !st.inMath {
+			for i < lineLen {
+				c := line[i]
+				if c >= utf8.RuneSelf {
+					_, sz := utf8.DecodeRune(line[i:])
+					i += sz
+					col++
+					continue
+				}
+				if outlineMarkupSpecial[c] {
+					break
+				}
+				i++
+				col++
+			}
+			if i >= lineLen {
+				break
+			}
+		}
+
 		b := line[i]
 
 		// 1. Inside raw span/block (`...` or ```...```).
@@ -345,6 +438,11 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 				}
 				continue
 			}
+			if b < utf8.RuneSelf {
+				i++
+				col++
+				continue
+			}
 			_, sz := utf8.DecodeRune(line[i:])
 			i += sz
 			col++
@@ -353,16 +451,21 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 
 		// 2. Inside block comment /* ... */ (supports arbitrary nesting).
 		if st.commentDepth > 0 {
-			if b == '/' && i+1 < len(line) && line[i+1] == '*' {
+			if b == '/' && i+1 < lineLen && line[i+1] == '*' {
 				st.commentDepth++
 				i += 2
 				col += 2
 				continue
 			}
-			if b == '*' && i+1 < len(line) && line[i+1] == '/' {
+			if b == '*' && i+1 < lineLen && line[i+1] == '/' {
 				st.commentDepth--
 				i += 2
 				col += 2
+				continue
+			}
+			if b < utf8.RuneSelf {
+				i++
+				col++
 				continue
 			}
 			_, sz := utf8.DecodeRune(line[i:])
@@ -373,9 +476,14 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 
 		// 3. Inside string literal "..." (in math or code arguments).
 		if inString {
-			if b == '\\' && i+1 < len(line) {
+			if b == '\\' && i+1 < lineLen {
 				i++
 				col++
+				if line[i] < utf8.RuneSelf {
+					i++
+					col++
+					continue
+				}
 				_, sz := utf8.DecodeRune(line[i:])
 				i += sz
 				col++
@@ -387,6 +495,11 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 				col++
 				continue
 			}
+			if b < utf8.RuneSelf {
+				i++
+				col++
+				continue
+			}
 			_, sz := utf8.DecodeRune(line[i:])
 			i += sz
 			col++
@@ -394,14 +507,14 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 		}
 
 		// 4. Line comment // (preserving http:// and https:// URLs).
-		if b == '/' && i+1 < len(line) && line[i+1] == '/' {
+		if b == '/' && i+1 < lineLen && line[i+1] == '/' {
 			if st.inMath || !isURLPrefix(line[:i]) {
 				break
 			}
 		}
 
 		// 5. Block comment opener /*.
-		if b == '/' && i+1 < len(line) && line[i+1] == '*' {
+		if b == '/' && i+1 < lineLen && line[i+1] == '*' {
 			st.commentDepth++
 			i += 2
 			col += 2
@@ -410,9 +523,14 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 
 		// 6. Inside math mode ($...$).
 		if st.inMath {
-			if b == '\\' && i+1 < len(line) {
+			if b == '\\' && i+1 < lineLen {
 				i++
 				col++
+				if line[i] < utf8.RuneSelf {
+					i++
+					col++
+					continue
+				}
 				_, sz := utf8.DecodeRune(line[i:])
 				i += sz
 				col++
@@ -430,6 +548,11 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 				col++
 				continue
 			}
+			if b < utf8.RuneSelf {
+				i++
+				col++
+				continue
+			}
 			_, sz := utf8.DecodeRune(line[i:])
 			i += sz
 			col++
@@ -437,9 +560,14 @@ func scanOutlineLine(src typst.LineSource, lineIdx int, st lexState, opts ParseO
 		}
 
 		// 7. Markup backslash escape (\$, \`, \<, \#, etc.).
-		if b == '\\' && i+1 < len(line) {
+		if b == '\\' && i+1 < lineLen {
 			i++
 			col++
+			if line[i] < utf8.RuneSelf {
+				i++
+				col++
+				continue
+			}
 			_, sz := utf8.DecodeRune(line[i:])
 			i += sz
 			col++

@@ -1,6 +1,7 @@
 package typst
 
 import (
+	"bytes"
 	"unicode"
 	"unicode/utf8"
 )
@@ -784,9 +785,363 @@ func hasChainContinuation(line []byte, idx int) bool {
 	return false
 }
 
+var (
+	markupSpecial [256]bool
+	mathSpecial   [256]bool
+	codeSpecial   [256]bool
+)
+
+func init() {
+	for _, b := range []byte{'`', '$', '/', '\\', '#'} {
+		markupSpecial[b] = true
+	}
+	for _, b := range []byte{'\\', '"', '$', '/'} {
+		mathSpecial[b] = true
+	}
+	for _, b := range []byte{'`', '$', '/', '\\', '"', '#', '{', '}', '(', ')', '[', ']', ';', '.'} {
+		codeSpecial[b] = true
+	}
+}
+
+// advanceLine updates ctx across one line without computing character column
+// indices or MathSpans. Because every Typst lexical delimiter is 7-bit ASCII
+// (< 0x80) and UTF-8 multi-byte sequences never contain ASCII bytes, byte-level
+// scanning with fast-path skipping produces the exact same end-of-line LineState
+// as scanLine.
+func advanceLine(ctx *scanCtx, line []byte) {
+	n := len(line)
+	i := 0
+	for i < n {
+		if ctx.inRaw {
+			rel := bytes.IndexByte(line[i:], '`')
+			if rel < 0 {
+				break
+			}
+			i += rel
+			runLen := 0
+			for i+runLen < n && line[i+runLen] == '`' {
+				runLen++
+			}
+			i += runLen
+			if runLen >= ctx.rawFenceLen {
+				ctx.inRaw = false
+				ctx.rawFenceLen = 0
+			}
+			continue
+		}
+
+		if ctx.commentDepth > 0 {
+			for i < n && line[i] != '/' && line[i] != '*' {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			b := line[i]
+			if b == '/' && i+1 < n && line[i+1] == '*' {
+				ctx.commentDepth++
+				i += 2
+				continue
+			}
+			if b == '*' && i+1 < n && line[i+1] == '/' {
+				ctx.commentDepth--
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+
+		if ctx.inString {
+			for i < n && line[i] != '\\' && line[i] != '"' {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			if line[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if line[i] == '"' {
+				ctx.inString = false
+			}
+			i++
+			continue
+		}
+
+		if ctx.inMath {
+			for i < n && !mathSpecial[line[i]] {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			b := line[i]
+			if b == '/' && i+1 < n {
+				if line[i+1] == '/' {
+					break
+				}
+				if line[i+1] == '*' {
+					ctx.commentDepth++
+					i += 2
+					continue
+				}
+			}
+			if b == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if b == '"' {
+				ctx.inString = true
+				i++
+				continue
+			}
+			if b == '$' {
+				ctx.inMath = false
+				i++
+				continue
+			}
+			i++
+			continue
+		}
+
+		isCode := ctx.isCodeContext()
+		if !isCode && len(ctx.stack) == 0 {
+			for i < n && !markupSpecial[line[i]] {
+				i++
+			}
+			if i >= n {
+				break
+			}
+		} else if isCode && !ctx.inHashChain {
+			for i < n && !codeSpecial[line[i]] {
+				i++
+			}
+			if i >= n {
+				break
+			}
+		}
+
+		b := line[i]
+
+		if b == '/' && i+1 < n {
+			if line[i+1] == '/' {
+				if isCode || !isURLPrefix(line[:i]) {
+					break
+				}
+			} else if line[i+1] == '*' {
+				ctx.commentDepth++
+				i += 2
+				continue
+			}
+		}
+
+		if !isCode && b == '\\' && i+1 < n {
+			i += 2
+			continue
+		}
+
+		if isCode && b == '"' {
+			ctx.inString = true
+			i++
+			continue
+		}
+
+		if b == '`' {
+			runLen := 0
+			for i+runLen < n && line[i+runLen] == '`' {
+				runLen++
+			}
+			i += runLen
+			if runLen != 2 {
+				ctx.inRaw = true
+				ctx.rawFenceLen = runLen
+			}
+			continue
+		}
+
+		if b == '$' {
+			ctx.inMath = true
+			i++
+			continue
+		}
+
+		if b == '#' && i+1 < n {
+			nextB := line[i+1]
+			switch nextB {
+			case '{':
+				ctx.inHashChain = false
+				ctx.push(blockCodeBrace)
+				ctx.codeDepth++
+				i += 2
+				continue
+			case '(':
+				ctx.inHashChain = false
+				ctx.push(blockCodeParen)
+				ctx.codeDepth++
+				i += 2
+				continue
+			case '[':
+				ctx.inHashChain = false
+				ctx.push(blockContentBracket)
+				i += 2
+				continue
+			}
+			if isIdentStart(nextB) {
+				i++
+				identStart := i
+				for i < n {
+					c := line[i]
+					if isIdentCont(c) {
+						i++
+					} else if c == '-' && i+1 < n && isIdentCont(line[i+1]) {
+						i++
+					} else {
+						break
+					}
+				}
+				if isTypstKeyword(line[identStart:i]) {
+					ctx.inCodeStmt = true
+					ctx.stmtBaseStackLen = len(ctx.stack)
+					ctx.stmtBaseCode = ctx.codeDepth
+					ctx.inHashChain = false
+				} else {
+					ctx.hashBaseStackLen = len(ctx.stack)
+					ctx.inHashChain = hasChainContinuation(line, i)
+				}
+				continue
+			}
+		}
+
+		if isCode {
+			switch b {
+			case '{':
+				ctx.push(blockCodeBrace)
+				ctx.codeDepth++
+				i++
+				continue
+			case '(':
+				ctx.push(blockCodeParen)
+				ctx.codeDepth++
+				i++
+				continue
+			case '[':
+				ctx.push(blockContentBracket)
+				i++
+				continue
+			case '}', ')':
+				if k, ok := ctx.top(); ok {
+					if (b == '}' && k == blockCodeBrace) || (b == ')' && k == blockCodeParen) {
+						ctx.pop()
+						if ctx.codeDepth > 0 {
+							ctx.codeDepth--
+						}
+						if ctx.inCodeStmt && len(ctx.stack) <= ctx.stmtBaseStackLen && ctx.codeDepth <= ctx.stmtBaseCode {
+							if b == '}' && !checkElseAhead(line, i+1) {
+								ctx.inCodeStmt = false
+							}
+						}
+						if ctx.inHashChain && len(ctx.stack) == ctx.hashBaseStackLen {
+							ctx.inHashChain = hasChainContinuation(line, i+1)
+						}
+					}
+				} else if ctx.codeDepth > 0 {
+					ctx.codeDepth--
+					if ctx.inCodeStmt && ctx.codeDepth <= ctx.stmtBaseCode {
+						if b == '}' && !checkElseAhead(line, i+1) {
+							ctx.inCodeStmt = false
+						}
+					}
+				}
+				i++
+				continue
+			case ';':
+				if ctx.inCodeStmt && len(ctx.stack) == ctx.stmtBaseStackLen && ctx.codeDepth == ctx.stmtBaseCode {
+					ctx.inCodeStmt = false
+				}
+				ctx.inHashChain = false
+				i++
+				continue
+			}
+			if ctx.inHashChain && len(ctx.stack) == ctx.hashBaseStackLen {
+				if b == '.' && i+1 < n && isIdentStart(line[i+1]) {
+					i++
+					for i < n {
+						c := line[i]
+						if isIdentCont(c) || (c == '-' && i+1 < n && isIdentCont(line[i+1])) {
+							i++
+						} else {
+							break
+						}
+					}
+					ctx.inHashChain = hasChainContinuation(line, i)
+					continue
+				}
+				ctx.inHashChain = false
+				continue
+			}
+			if b == ']' {
+				if k, ok := ctx.top(); ok && k == blockContentBracket {
+					ctx.pop()
+					ctx.inCodeStmt = false
+					ctx.inHashChain = false
+					i++
+					continue
+				}
+			}
+		} else if k, ok := ctx.top(); ok && k == blockContentBracket {
+			if b == '[' {
+				ctx.push(blockContentBracket)
+				i++
+				continue
+			}
+			if b == ']' {
+				ctx.pop()
+				if ctx.inCodeStmt && len(ctx.stack) == ctx.stmtBaseStackLen && ctx.codeDepth == ctx.stmtBaseCode {
+					if !checkElseAhead(line, i+1) {
+						ctx.inCodeStmt = false
+					}
+				}
+				if ctx.inHashChain && len(ctx.stack) == ctx.hashBaseStackLen {
+					if !hasChainContinuation(line, i+1) {
+						ctx.inHashChain = false
+					}
+				}
+				i++
+				continue
+			}
+		}
+
+		i++
+	}
+
+	if !ctx.inString && ctx.commentDepth == 0 {
+		ctx.inCodeStmt = false
+	}
+	ctx.inHashChain = false
+}
+
+// AdvanceLineState advances LineState across a single line without collecting
+// MathSpans. Prefer this over ScanLineState when only the next LineState is needed.
+func AdvanceLineState(prev LineState, line []byte) LineState {
+	ctx := newScanCtx(prev, true)
+	advanceLine(&ctx, line)
+	return LineState{
+		InMath:       ctx.inMath,
+		InRaw:        ctx.inRaw,
+		RawFenceLen:  ctx.rawFenceLen,
+		CommentDepth: ctx.commentDepth,
+		CodeDepth:    ctx.codeDepth,
+	}
+}
+
 // ScanLineState advances LineState across a single line and returns all MathSpans
 // found on that line (with 0-based character columns matching util.DecodeCharacter).
 func ScanLineState(prev LineState, line []byte) (next LineState, mathSpans []MathSpan) {
+	if !prev.InMath && bytes.IndexByte(line, '$') < 0 {
+		return AdvanceLineState(prev, line), nil
+	}
 	ctx := newScanCtx(prev, true)
 	spans, _ := scanLine(&ctx, line, true, -1)
 	next = LineState{
@@ -827,7 +1182,7 @@ func DetectModeAt(src LineSource, line, col int) Mode {
 
 	ctx := newScanCtx(LineState{}, true)
 	for l := 0; l < line; l++ {
-		scanLine(&ctx, src.LineBytes(l), false, -1)
+		advanceLine(&ctx, src.LineBytes(l))
 	}
 	_, m := scanLine(&ctx, src.LineBytes(line), false, col)
 	return m

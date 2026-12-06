@@ -106,12 +106,15 @@ func wouldHandleTypstRune(b *buffer.Buffer, c *buffer.Cursor, r rune) bool {
 		return detectModeAtLoc(b, start) != ModeRaw
 	}
 	pos := c.Loc
-	if isEscapedAt(b, pos) || detectModeAtLoc(b, pos) == ModeRaw {
+	if isEscapedAt(b, pos) {
+		return false
+	}
+	mode := detectModeAtLoc(b, pos)
+	if mode == ModeRaw {
 		return false
 	}
 	lineBytes := b.LineBytes(pos.Y)
 	lineLen := util.CharacterCount(lineBytes)
-	mode := detectModeAtLoc(b, pos)
 	var nextRune, prevRune rune
 	if pos.X < lineLen {
 		nextRune = b.RuneAt(pos)

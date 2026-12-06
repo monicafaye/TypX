@@ -423,6 +423,70 @@ func TestToggleSetting(t *testing.T) {
 	}
 }
 
+type fakeDirtyDoc struct {
+	ver           uint64
+	startLine     int
+	endLine       int
+	sameLineCount bool
+}
+
+func (f *fakeDirtyDoc) DirtyRangeSince(lastVer uint64) (uint64, int, int, bool, bool) {
+	if lastVer == f.ver {
+		return f.ver, -1, -1, true, true
+	}
+	if lastVer+1 == f.ver {
+		return f.ver, f.startLine, f.endLine, f.sameLineCount, true
+	}
+	return f.ver, 0, 0, false, false
+}
+
+func TestBufferCacheIncrementalDirtyRangePropagation(t *testing.T) {
+	lines := typst.SliceSource{
+		[]byte("Normal line 0"),
+		[]byte("alpha beta"),
+		[]byte("gamma delta"),
+		[]byte("Normal line 3"),
+	}
+	doc := &fakeDirtyDoc{ver: 1}
+	cache := NewBufferCache()
+
+	lv1 := cache.LineView(doc, 1, lines, 1, nil)
+	lv2 := cache.LineView(doc, 1, lines, 2, nil)
+	if len(lv1.Spans) != 0 || len(lv2.Spans) != 0 {
+		t.Fatalf("expected no spans outside math, got %d and %d", len(lv1.Spans), len(lv2.Spans))
+	}
+
+	// Edit line 0 to open multi-line math -> must invalidate downstream views on lines 1 and 2.
+	lines[0] = []byte("$")
+	doc.ver = 2
+	doc.startLine = 0
+	doc.endLine = 0
+	doc.sameLineCount = true
+
+	lv1After := cache.LineView(doc, 2, lines, 1, nil)
+	lv2After := cache.LineView(doc, 2, lines, 2, nil)
+	if string(lv1After.DisplayText) != "α β" {
+		t.Fatalf("line 1 after opening math = %q, want %q", string(lv1After.DisplayText), "α β")
+	}
+	if string(lv2After.DisplayText) != "γ δ" {
+		t.Fatalf("line 2 after opening math = %q, want %q", string(lv2After.DisplayText), "γ δ")
+	}
+
+	// Edit line 3 (no state change) -> lines 1 and 2 views stay cached and exact.
+	lines[3] = []byte("Edited tail")
+	doc.ver = 3
+	doc.startLine = 3
+	doc.endLine = 3
+	doc.sameLineCount = true
+
+	if cache.LineView(doc, 3, lines, 1, nil) != lv1After {
+		t.Fatalf("expected line 1 view to be reused when only line 3 changed")
+	}
+	if string(cache.LineView(doc, 3, lines, 3, nil).DisplayText) != "Edited tail" {
+		t.Fatalf("expected updated line 3 view")
+	}
+}
+
 func BenchmarkBufferCache20kLines(b *testing.B) {
 	big := make(typst.SliceSource, 20000)
 	for i := range big {

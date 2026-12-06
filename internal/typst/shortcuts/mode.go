@@ -37,8 +37,9 @@ func (m Mode) String() string {
 }
 
 var (
-	modeDetectorMu sync.RWMutex
-	modeDetectorFn func(lines [][]byte, line, col int) Mode
+	modeDetectorMu       sync.RWMutex
+	modeDetectorFn       func(lines [][]byte, line, col int) Mode
+	bufferModeDetectorFn func(b *buffer.Buffer, loc buffer.Loc) Mode
 )
 
 // SetModeDetector installs an optional external lexical mode detector (primarily
@@ -46,6 +47,14 @@ var (
 func SetModeDetector(fn func(lines [][]byte, line, col int) Mode) {
 	modeDetectorMu.Lock()
 	modeDetectorFn = fn
+	modeDetectorMu.Unlock()
+}
+
+// SetBufferModeDetector installs an optional cached buffer-level mode detector
+// used by detectModeAtLoc when no SetModeDetector override is active.
+func SetBufferModeDetector(fn func(b *buffer.Buffer, loc buffer.Loc) Mode) {
+	modeDetectorMu.Lock()
+	bufferModeDetectorFn = fn
 	modeDetectorMu.Unlock()
 }
 
@@ -71,12 +80,16 @@ func detectModeAtLoc(b *buffer.Buffer, loc buffer.Loc) Mode {
 	}
 	modeDetectorMu.RLock()
 	fn := modeDetectorFn
+	bufFn := bufferModeDetectorFn
 	modeDetectorMu.RUnlock()
 	if fn == nil {
 		y := util.Clamp(loc.Y, 0, b.LinesNum()-1)
 		x := loc.X
 		if x < 0 {
 			x = 0
+		}
+		if bufFn != nil {
+			return bufFn(b, buffer.Loc{X: x, Y: y})
 		}
 		return Mode(typst.DetectModeAt(b, y, x))
 	}

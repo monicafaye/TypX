@@ -132,6 +132,14 @@ type SharedBuffer struct {
 	// version is incremented atomically on every text mutation
 	version atomic.Uint64
 
+	// editRing records recent (version, startLine, endLine) mutations so
+	// caches (mode, word count, concealment) can invalidate incrementally
+	// even before FlushObservers runs.
+	editMu        sync.Mutex
+	editRing      [editRingSize]editRange
+	lastLineCount int
+	hasLineCount  bool
+
 	// SymbolHighlights stores semantic symbol occurrence ranges (main goroutine only).
 	SymbolHighlights []HighlightRange
 }
@@ -248,7 +256,7 @@ func (b *SharedBuffer) MarkModified(start, end int) {
 		b.LineArray.invalidateSearchMatches(i)
 	}
 
-	b.recordChange(start)
+	b.recordChangeRange(start, end)
 }
 
 // DisableReload disables future reloads of this sharedbuffer
@@ -481,6 +489,8 @@ func NewBuffer(r io.Reader, size int64, path string, btype BufType, cmd Command)
 
 			b.LineArray = NewLineArray(uint64(size), ff, reader)
 		}
+		b.lastLineCount = len(b.lines)
+		b.hasLineCount = true
 		b.EventHandler = NewEventHandler(b.SharedBuffer, b.cursors)
 
 		// The last time this file was modified

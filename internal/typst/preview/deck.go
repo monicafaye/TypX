@@ -826,10 +826,38 @@ func (d *DocumentDeck) prepareViewport(scaledW, viewW, viewH, scrollY, scrollX i
 	}, nil
 }
 
+func fillRGBARect(dst *image.RGBA, y0, y1 int, col color.RGBA) {
+	if y0 < 0 {
+		y0 = 0
+	}
+	h := dst.Bounds().Dy()
+	if y1 > h {
+		y1 = h
+	}
+	if y0 >= y1 {
+		return
+	}
+	w := dst.Bounds().Dx()
+	rowBytes := w * 4
+	firstOff := y0 * dst.Stride
+	firstRow := dst.Pix[firstOff : firstOff+rowBytes]
+	for x := 0; x < rowBytes; x += 4 {
+		firstRow[x] = col.R
+		firstRow[x+1] = col.G
+		firstRow[x+2] = col.B
+		firstRow[x+3] = col.A
+	}
+	for y := y0 + 1; y < y1; y++ {
+		off := y * dst.Stride
+		copy(dst.Pix[off:off+rowBytes], firstRow)
+	}
+}
+
 func (d *DocumentDeck) compositePrepared(prep *preparedViewport) (*image.RGBA, error) {
 	canvas := image.NewRGBA(image.Rect(0, 0, prep.outW, prep.outH))
 	gapCol := color.RGBA{R: 22, G: 25, B: 34, A: 255}
-	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: gapCol}, image.Point{}, draw.Src)
+	filledUntil := 0
+	rowBytes := prep.outW * 4
 
 	for i, p := range d.pages {
 		top := d.pageTops[i]
@@ -849,9 +877,36 @@ func (d *DocumentDeck) compositePrepared(prep *preparedViewport) (*image.RGBA, e
 		if visBot > prep.scrollY+prep.outH {
 			visBot = prep.scrollY + prep.outH
 		}
-		dstRect := image.Rect(0, visTop-prep.scrollY, prep.outW, visBot-prep.scrollY)
-		srcPt := image.Pt(prep.scrollX, visTop-top)
-		draw.Draw(canvas, dstRect, sc, srcPt, draw.Src)
+		dstY0 := visTop - prep.scrollY
+		dstY1 := visBot - prep.scrollY
+		if dstY0 > filledUntil {
+			fillRGBARect(canvas, filledUntil, dstY0, gapCol)
+		}
+		srcY0 := visTop - top
+		srcXOff := prep.scrollX * 4
+		scW := sc.Bounds().Dx()
+		scH := sc.Bounds().Dy()
+		copyBytes := rowBytes
+		if avail := (scW - prep.scrollX) * 4; avail < copyBytes {
+			copyBytes = avail
+		}
+		if copyBytes > 0 {
+			for dy := 0; dy < dstY1-dstY0; dy++ {
+				sy := srcY0 + dy
+				if sy < 0 || sy >= scH {
+					continue
+				}
+				sOff := sy*sc.Stride + srcXOff
+				dOff := (dstY0 + dy) * canvas.Stride
+				copy(canvas.Pix[dOff:dOff+copyBytes], sc.Pix[sOff:sOff+copyBytes])
+			}
+		}
+		if dstY1 > filledUntil {
+			filledUntil = dstY1
+		}
+	}
+	if filledUntil < prep.outH {
+		fillRGBARect(canvas, filledUntil, prep.outH, gapCol)
 	}
 	return canvas, nil
 }

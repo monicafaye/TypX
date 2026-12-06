@@ -1,9 +1,11 @@
 package conceal
 
 import (
+	"bytes"
 	"reflect"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	runewidth "github.com/mattn/go-runewidth"
 	"github.com/monicafaye/TypX/internal/typst"
@@ -102,10 +104,17 @@ func decodeCells(line []byte) []charCell {
 		return nil
 	}
 	cells := make([]charCell, 0, len(line))
-	for len(line) > 0 {
-		r, combc, size := util.DecodeCharacter(line)
+	n := len(line)
+	for i := 0; i < n; {
+		b := line[i]
+		if b < utf8.RuneSelf && (i+1 == n || line[i+1] < utf8.RuneSelf) {
+			cells = append(cells, charCell{base: rune(b)})
+			i++
+			continue
+		}
+		r, combc, size := util.DecodeCharacter(line[i:])
 		cells = append(cells, charCell{base: r, comb: combc})
-		line = line[size:]
+		i += size
 	}
 	return cells
 }
@@ -623,7 +632,13 @@ func matchMathToken(cells []charCell, i int, inMathContent []bool) (Span, bool) 
 	}
 
 	// 1. Greedy longest-prefix lookup in curated mathBuckets.
-	if entries, ok := mathBuckets[cells[i].base]; ok {
+	var entries []symbolEntry
+	if base := cells[i].base; base >= 0 && base < 128 {
+		entries = mathASCIIBuckets[base]
+	} else {
+		entries = mathBuckets[base]
+	}
+	if len(entries) > 0 {
 		for _, entry := range entries {
 			patLen := len(entry.runes)
 			if i+patLen > n {
@@ -658,15 +673,11 @@ func matchMathToken(cells []charCell, i int, inMathContent []bool) (Span, bool) 
 					}
 				}
 			}
-			w := runewidth.RuneWidth(entry.glyph)
-			if w <= 0 {
-				w = 1
-			}
 			return Span{
 				BufStart: i,
 				BufEnd:   i + patLen,
 				Glyph:    entry.glyph,
-				Width:    w,
+				Width:    entry.width,
 			}, true
 		}
 	}
@@ -713,15 +724,11 @@ func matchMathToken(cells []charCell, i int, inMathContent []bool) (Span, bool) 
 		leftOK := i == 0 || !isPlainRune(cells[i-1], '.')
 		rightOK := i+3 >= n || !isPlainRune(cells[i+3], '.')
 		if leftOK && rightOK {
-			w := runewidth.RuneWidth('…')
-			if w <= 0 {
-				w = 1
-			}
 			return Span{
 				BufStart: i,
 				BufEnd:   i + 3,
 				Glyph:    '…',
-				Width:    w,
+				Width:    ellipsisWidth,
 			}, true
 		}
 	}
@@ -845,22 +852,14 @@ func matchMarkupToken(cells []charCell, i int, inMarkup []bool) (Span, bool) {
 			leftOK := !isHTMLCommentOpen && (i == 0 || (!isPlainRune(cells[i-1], '-') && !isPlainRune(cells[i-1], '<') && !isPlainRune(cells[i-1], '\\')))
 			rightOK := i+3 >= n || (!isPlainRune(cells[i+3], '-') && !isPlainRune(cells[i+3], '>'))
 			if leftOK && rightOK {
-				w := runewidth.RuneWidth('—')
-				if w <= 0 {
-					w = 1
-				}
-				return Span{BufStart: i, BufEnd: i + 3, Glyph: '—', Width: w}, true
+				return Span{BufStart: i, BufEnd: i + 3, Glyph: '—', Width: emDashWidth}, true
 			}
 		}
 		if i+2 <= n && inMarkup[i+1] && isPlainRune(cells[i+1], '-') {
 			leftOK := !isHTMLCommentOpen && (i == 0 || (!isPlainRune(cells[i-1], '-') && !isPlainRune(cells[i-1], '<') && !isPlainRune(cells[i-1], '\\')))
 			rightOK := i+2 >= n || (!isPlainRune(cells[i+2], '-') && !isPlainRune(cells[i+2], '>'))
 			if leftOK && rightOK {
-				w := runewidth.RuneWidth('–')
-				if w <= 0 {
-					w = 1
-				}
-				return Span{BufStart: i, BufEnd: i + 2, Glyph: '–', Width: w}, true
+				return Span{BufStart: i, BufEnd: i + 2, Glyph: '–', Width: enDashWidth}, true
 			}
 		}
 	}
@@ -871,21 +870,91 @@ func matchMarkupToken(cells []charCell, i int, inMarkup []bool) (Span, bool) {
 		leftOK := i == 0 || (!isPlainRune(cells[i-1], '.') && !isPlainRune(cells[i-1], '\\'))
 		rightOK := i+3 >= n || !isPlainRune(cells[i+3], '.')
 		if leftOK && rightOK {
-			w := runewidth.RuneWidth('…')
-			if w <= 0 {
-				w = 1
-			}
-			return Span{BufStart: i, BufEnd: i + 3, Glyph: '…', Width: w}, true
+			return Span{BufStart: i, BufEnd: i + 3, Glyph: '…', Width: ellipsisWidth}, true
 		}
 	}
 
 	return Span{}, false
 }
 
+func scanIdentityLine(line []byte) *LineView {
+	n := len(line)
+	if n == 0 {
+		return &LineView{
+			OriginalLen: 0,
+			VisToBuf:    []int{0},
+			BufToVis:    []int{0},
+		}
+	}
+	// Fast ASCII check: if every byte is < 0x80, rune offsets == byte offsets.
+	allASCII := true
+	for i := 0; i < n; i++ {
+		if line[i] >= utf8.RuneSelf {
+			allASCII = false
+			break
+		}
+	}
+	if allASCII {
+		displayText := make([]rune, n)
+		visToBuf := make([]int, n+1)
+		bufToVis := make([]int, n+1)
+		for i := 0; i < n; i++ {
+			displayText[i] = rune(line[i])
+			visToBuf[i] = i
+			bufToVis[i] = i
+		}
+		visToBuf[n] = n
+		bufToVis[n] = n
+		return &LineView{
+			OriginalLen: n,
+			DisplayText: displayText,
+			VisToBuf:    visToBuf,
+			BufToVis:    bufToVis,
+		}
+	}
+	cells := decodeCells(line)
+	cn := len(cells)
+	displayText := make([]rune, 0, cn)
+	visToBuf := make([]int, 0, cn+1)
+	bufToVis := make([]int, cn+1)
+	for i := 0; i < cn; i++ {
+		bufToVis[i] = len(displayText)
+		displayText = append(displayText, cells[i].base)
+		visToBuf = append(visToBuf, i)
+		for _, m := range cells[i].comb {
+			displayText = append(displayText, m)
+			visToBuf = append(visToBuf, i)
+		}
+	}
+	bufToVis[cn] = len(displayText)
+	visToBuf = append(visToBuf, cn)
+	return &LineView{
+		OriginalLen: cn,
+		DisplayText: displayText,
+		VisToBuf:    visToBuf,
+		BufToVis:    bufToVis,
+	}
+}
+
 // ScanLine computes concealed spans and bidirectional rune-offset coordinate
 // maps for a single line given its entering LineState, line MathSpans, and
 // optional active cursor columns (for "token" mode unconcealing).
 func ScanLine(line []byte, lineState typst.LineState, mathSpans []typst.MathSpan, activeCursorCols []int) *LineView {
+	if len(line) == 0 {
+		return &LineView{
+			OriginalLen: 0,
+			VisToBuf:    []int{0},
+			BufToVis:    []int{0},
+		}
+	}
+	// Fast path: when no math spans exist on this line and no markup typography
+	// triggers ("--" or "...") are present, the line cannot produce any spans.
+	if !lineState.InMath && len(mathSpans) == 0 &&
+		bytes.Index(line, []byte("--")) < 0 &&
+		bytes.Index(line, []byte("...")) < 0 {
+		return scanIdentityLine(line)
+	}
+
 	cells := decodeCells(line)
 	n := len(cells)
 	if n == 0 {
@@ -1008,9 +1077,19 @@ func NewBufferCache() *BufferCache {
 	}
 }
 
+// DirtyRangeProvider is optionally implemented by a BufferCache docKey (such as
+// *buffer.SharedBuffer) to report minimal modified line ranges between versions.
+type DirtyRangeProvider interface {
+	DirtyRangeSince(lastVer uint64) (curVer uint64, startLine, endLine int, sameLineCount, ok bool)
+}
+
 func isComparableKey(k any) bool {
 	if k == nil {
 		return false
+	}
+	switch k.(type) {
+	case string, int, int64, uint64, uintptr:
+		return true
 	}
 	return reflect.TypeOf(k).Comparable()
 }
@@ -1072,7 +1151,7 @@ func (c *BufferCache) LineView(docKey any, version uint64, src typst.LineSource,
 	if c == nil || !isComparableKey(docKey) {
 		var st typst.LineState
 		for i := 0; i < lineN; i++ {
-			st, _ = typst.ScanLineState(st, src.LineBytes(i))
+			st = typst.AdvanceLineState(st, src.LineBytes(i))
 		}
 		lineBytes := src.LineBytes(lineN)
 		_, mathSpans := typst.ScanLineState(st, lineBytes)
@@ -1093,16 +1172,84 @@ func (c *BufferCache) LineView(docKey any, version uint64, src typst.LineSource,
 	}
 
 	dc := c.touchDocLocked(docKey)
-	if dc.version != version || len(dc.states) == 0 {
+	if len(dc.states) == 0 {
 		dc.version = version
 		dc.states = append(dc.states[:0], typst.LineState{})
 		dc.views = make(map[int]*LineView)
 		dc.order = dc.order[:0]
+	} else if dc.version != version {
+		updated := false
+		if dp, ok := docKey.(DirtyRangeProvider); ok {
+			curVer, startLine, endLine, sameLineCount, histOK := dp.DirtyRangeSince(dc.version)
+			if histOK && curVer == version {
+				updated = true
+				dc.version = version
+				if startLine >= 0 {
+					nLines := src.LinesNum()
+					if sameLineCount {
+						// Invalidate views for directly edited lines and propagate
+						// LineState changes only until state converges.
+						if startLine < len(dc.states) {
+							for idx := startLine; idx <= endLine && idx < nLines; idx++ {
+								delete(dc.views, idx)
+							}
+							idx := startLine
+							for idx+1 < len(dc.states) && idx < nLines {
+								next := typst.AdvanceLineState(dc.states[idx], src.LineBytes(idx))
+								changed := next != dc.states[idx+1]
+								dc.states[idx+1] = next
+								if changed {
+									delete(dc.views, idx+1)
+								}
+								if idx >= endLine && !changed {
+									break
+								}
+								idx++
+							}
+						} else {
+							for ln := range dc.views {
+								if ln >= startLine {
+									delete(dc.views, ln)
+								}
+							}
+						}
+					} else {
+						keep := startLine + 1
+						if keep < 1 {
+							keep = 1
+						}
+						if keep < len(dc.states) {
+							dc.states = dc.states[:keep]
+						}
+						for ln := range dc.views {
+							if ln >= startLine {
+								delete(dc.views, ln)
+							}
+						}
+					}
+					if len(dc.order) > len(dc.views) {
+						dst := dc.order[:0]
+						for _, ln := range dc.order {
+							if _, exists := dc.views[ln]; exists {
+								dst = append(dst, ln)
+							}
+						}
+						dc.order = dst
+					}
+				}
+			}
+		}
+		if !updated {
+			dc.version = version
+			dc.states = append(dc.states[:0], typst.LineState{})
+			dc.views = make(map[int]*LineView)
+			dc.order = dc.order[:0]
+		}
 	}
 
 	for len(dc.states) <= lineN {
 		idx := len(dc.states) - 1
-		next, _ := typst.ScanLineState(dc.states[idx], src.LineBytes(idx))
+		next := typst.AdvanceLineState(dc.states[idx], src.LineBytes(idx))
 		dc.states = append(dc.states, next)
 	}
 

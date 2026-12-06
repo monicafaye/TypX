@@ -292,3 +292,54 @@ func TestTypstBufferDefaultsAppliedOnOpen(t *testing.T) {
 	assert.Equal(t, true, b.Settings["tabstospaces"])
 	assert.Equal(t, float64(2), b.Settings["tabsize"])
 }
+
+func TestDirtyRangeSince(t *testing.T) {
+	CloseOpenBuffers()
+	b := NewBufferFromString("line0\nline1\nline2\nline3\n", "dirty.typ", BTDefault)
+	defer b.Close()
+
+	v0 := b.Version()
+	cur, s, e, same, ok := b.SharedBuffer.DirtyRangeSince(v0)
+	assert.True(t, ok)
+	assert.Equal(t, v0, cur)
+	assert.Equal(t, -1, s)
+	assert.Equal(t, -1, e)
+	assert.True(t, same)
+
+	// Single-line edit preserves line count and reports exact line.
+	b.Insert(Loc{0, 2}, "abc")
+	v1 := b.Version()
+	cur, s, e, same, ok = b.SharedBuffer.DirtyRangeSince(v0)
+	assert.True(t, ok)
+	assert.Equal(t, v1, cur)
+	assert.Equal(t, 2, s)
+	assert.Equal(t, 2, e)
+	assert.True(t, same)
+
+	// Multi-edit accumulation computes minimal union range.
+	b.Insert(Loc{0, 1}, "z")
+	b.Insert(Loc{0, 3}, "w")
+	v2 := b.Version()
+	cur, s, e, same, ok = b.SharedBuffer.DirtyRangeSince(v0)
+	assert.True(t, ok)
+	assert.Equal(t, v2, cur)
+	assert.Equal(t, 1, s)
+	assert.Equal(t, 3, e)
+	assert.True(t, same)
+
+	// Newline insert flips sameLineCount to false.
+	b.Insert(Loc{0, 2}, "\n")
+	v3 := b.Version()
+	cur, s, e, same, ok = b.SharedBuffer.DirtyRangeSince(v2)
+	assert.True(t, ok)
+	assert.Equal(t, v3, cur)
+	assert.Equal(t, 2, s)
+	assert.False(t, same)
+
+	// Exceeding ring capacity returns ok=false so callers fall back safely.
+	for i := 0; i < editRingSize+5; i++ {
+		b.Insert(Loc{0, 0}, "a")
+	}
+	_, _, _, _, ok = b.SharedBuffer.DirtyRangeSince(v3)
+	assert.False(t, ok)
+}

@@ -1,10 +1,32 @@
 package highlight
 
 import (
+	"bytes"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 )
+
+func sliceStartFast(slc []byte, index int, isASCII bool) []byte {
+	if isASCII {
+		if index >= len(slc) {
+			return slc[len(slc):]
+		}
+		return slc[index:]
+	}
+	return sliceStart(slc, index)
+}
+
+func sliceEndFast(slc []byte, index int, isASCII bool) []byte {
+	if isASCII {
+		if index >= len(slc) {
+			return slc
+		}
+		return slc[:index]
+	}
+	return sliceEnd(slc, index)
+}
 
 func sliceStart(slc []byte, index int) []byte {
 	len := len(slc)
@@ -68,9 +90,18 @@ type LineStates interface {
 
 // A Highlighter contains the information needed to highlight a string
 type Highlighter struct {
-	mu         sync.Mutex
-	lastRegion *region
-	Def        *Def
+	mu             sync.Mutex
+	lastRegion     *region
+	Def            *Def
+	fullHighlights []Group
+}
+
+func (h *Highlighter) scratchGroups(n int) []Group {
+	if cap(h.fullHighlights) < n {
+		h.fullHighlights = make([]Group, n)
+	}
+	buf := h.fullHighlights[:n]
+	return buf
 }
 
 // NewHighlighter returns a new highlighter from the given syntax definition
@@ -84,36 +115,93 @@ func NewHighlighter(def *Def) *Highlighter {
 // color's group (represented as one byte)
 type LineMatch map[int]Group
 
-func findIndex(regex *regexp.Regexp, skip *regexp.Regexp, str []byte) []int {
-	var strbytes []byte
-	if skip != nil {
-		strbytes = skip.ReplaceAllFunc(str, func(match []byte) []byte {
-			res := make([]byte, CharacterCount(match))
-			return res
-		})
-	} else {
-		strbytes = str
+func findIndexFast(regex *regexp.Regexp, filter *regexFilter, skip *regexp.Regexp, skipFilter *regexFilter, str []byte, lm lineMask, lineLen int) (int, int, bool) {
+	if filter.exactEOL && skip == nil {
+		return lineLen, lineLen, true
 	}
 
+	skipActive := skip != nil && skipFilter.mayMatch(str, lm)
+	if !skipActive {
+		if !filter.mayMatch(str, lm) {
+			return 0, 0, false
+		}
+		if len(filter.exactLit) > 0 {
+			var idx int
+			if len(filter.exactLit) == 1 {
+				idx = bytes.IndexByte(str, filter.exactLit[0])
+			} else {
+				idx = bytes.Index(str, filter.exactLit)
+			}
+			if idx < 0 {
+				return 0, 0, false
+			}
+			end := idx + len(filter.exactLit)
+			if lm.isASCII {
+				return idx, end, true
+			}
+			return runePos(idx, str), runePos(end, str), true
+		}
+		if filter.exactEOL {
+			return lineLen, lineLen, true
+		}
+		match := regex.FindIndex(str)
+		if match == nil {
+			return 0, 0, false
+		}
+		if lm.isASCII {
+			return match[0], match[1], true
+		}
+		return runePos(match[0], str), runePos(match[1], str), true
+	}
+
+	strbytes := skip.ReplaceAllFunc(str, func(match []byte) []byte {
+		return make([]byte, CharacterCount(match))
+	})
 	match := regex.FindIndex(strbytes)
 	if match == nil {
-		return nil
+		return 0, 0, false
 	}
-	// return []int{match.Index, match.Index + match.Length}
-	return []int{runePos(match[0], str), runePos(match[1], str)}
+	if lm.isASCII {
+		return match[0], match[1], true
+	}
+	return runePos(match[0], str), runePos(match[1], str), true
 }
 
-func findAllIndex(regex *regexp.Regexp, str []byte) [][]int {
+func findAllIndexFast(regex *regexp.Regexp, filter *regexFilter, str []byte, lm lineMask) [][]int {
+	if !filter.mayMatch(str, lm) {
+		return nil
+	}
 	matches := regex.FindAllIndex(str, -1)
+	if len(matches) == 0 || lm.isASCII {
+		return matches
+	}
+	// Convert byte offsets to character indices in a single monotonic pass O(L).
+	prevByte := 0
+	prevChar := 0
 	for i, m := range matches {
-		matches[i][0] = runePos(m[0], str)
-		matches[i][1] = runePos(m[1], str)
+		b0, b1 := m[0], m[1]
+		if b0 > prevByte {
+			prevChar += CharacterCount(str[prevByte:b0])
+			prevByte = b0
+		}
+		c0 := prevChar
+		if b1 > prevByte {
+			prevChar += CharacterCount(str[prevByte:b1])
+			prevByte = b1
+		}
+		matches[i][0] = c0
+		matches[i][1] = prevChar
 	}
 	return matches
 }
 
-func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchEnd bool, lineNum int, line []byte, curRegion *region, statesOnly bool) LineMatch {
-	lineLen := CharacterCount(line)
+func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchEnd bool, lineNum int, line []byte, curRegion *region, statesOnly bool, lm lineMask) LineMatch {
+	var lineLen int
+	if lm.isASCII {
+		lineLen = len(line)
+	} else {
+		lineLen = CharacterCount(line)
+	}
 	if start == 0 {
 		if !statesOnly {
 			if _, ok := highlights[0]; !ok {
@@ -123,49 +211,68 @@ func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchE
 	}
 
 	var firstRegion *region
-	firstLoc := []int{lineLen, 0}
+	firstStart, firstEnd := lineLen, 0
 	searchNesting := true
-	endLoc := findIndex(curRegion.end, curRegion.skip, line)
-	if endLoc != nil {
-		if start == endLoc[0] {
+	endStart, endEnd, hasEnd := findIndexFast(curRegion.end, &curRegion.endFilter, curRegion.skip, &curRegion.skipFilter, line, lm, lineLen)
+	if hasEnd {
+		if start == endStart {
 			searchNesting = false
 		} else {
-			firstLoc = endLoc
+			firstStart, firstEnd = endStart, endEnd
 		}
 	}
 	if searchNesting {
 		for _, r := range curRegion.rules.regions {
-			loc := findIndex(r.start, r.skip, line)
-			if loc != nil {
-				if loc[0] < firstLoc[0] {
-					firstLoc = loc
-					firstRegion = r
-				}
+			ls, le, ok := findIndexFast(r.start, &r.startFilter, r.skip, &r.skipFilter, line, lm, lineLen)
+			if ok && ls < firstStart {
+				firstStart, firstEnd = ls, le
+				firstRegion = r
 			}
 		}
 	}
-	if firstRegion != nil && firstLoc[0] != lineLen {
+	if firstRegion != nil && firstStart != lineLen {
 		if !statesOnly {
-			highlights[start+firstLoc[0]] = firstRegion.limitGroup
+			highlights[start+firstStart] = firstRegion.limitGroup
 		}
-		h.highlightEmptyRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, sliceStart(line, firstLoc[1]), statesOnly)
-		h.highlightRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, sliceStart(line, firstLoc[1]), firstRegion, statesOnly)
+		rest := sliceStartFast(line, firstEnd, lm.isASCII)
+		restMask := computeLineMask(rest)
+		h.highlightEmptyRegion(highlights, start+firstEnd, canMatchEnd, lineNum, rest, statesOnly, restMask)
+		h.highlightRegion(highlights, start+firstEnd, canMatchEnd, lineNum, rest, firstRegion, statesOnly, restMask)
 		return highlights
 	}
 
 	if !statesOnly {
-		fullHighlights := make([]Group, lineLen)
-		for i := 0; i < len(fullHighlights); i++ {
+		fillLen := lineLen
+		patLine := line
+		patMask := lm
+		if hasEnd {
+			fillLen = endStart
+			if fillLen > lineLen {
+				fillLen = lineLen
+			}
+			patLine = sliceEndFast(line, endEnd, lm.isASCII)
+			patMask = computeLineMask(patLine)
+		}
+		fullHighlights := h.scratchGroups(fillLen)
+		for i := 0; i < fillLen; i++ {
 			fullHighlights[i] = curRegion.group
 		}
 
-		if searchNesting {
+		if searchNesting && fillLen > 0 {
 			for _, p := range curRegion.rules.patterns {
 				if curRegion.group == curRegion.limitGroup || p.group == curRegion.limitGroup {
-					matches := findAllIndex(p.regex, line)
+					searchLine, searchMask := patLine, patMask
+					if hasEnd && p.filter.hasEndAnchor {
+						searchLine, searchMask = line, lm
+					}
+					matches := findAllIndexFast(p.regex, &p.filter, searchLine, searchMask)
 					for _, m := range matches {
-						if (endLoc == nil) || (m[0] < endLoc[0]) {
-							for i := m[0]; i < m[1]; i++ {
+						if !hasEnd || m[0] < endStart {
+							hi := m[1]
+							if hi > fillLen {
+								hi = fillLen
+							}
+							for i := m[0]; i < hi; i++ {
 								fullHighlights[i] = p.group
 							}
 						}
@@ -173,29 +280,30 @@ func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchE
 				}
 			}
 		}
-		for i, h := range fullHighlights {
-			if i == 0 || h != fullHighlights[i-1] {
-				highlights[start+i] = h
+		for i, g := range fullHighlights {
+			if i == 0 || g != fullHighlights[i-1] {
+				highlights[start+i] = g
 			}
 		}
 	}
 
-	loc := endLoc
-	if loc != nil {
+	if hasEnd {
 		if !statesOnly {
-			highlights[start+loc[0]] = curRegion.limitGroup
+			highlights[start+endStart] = curRegion.limitGroup
 		}
+		rest := sliceStartFast(line, endEnd, lm.isASCII)
+		restMask := computeLineMask(rest)
 		if curRegion.parent == nil {
 			if !statesOnly {
-				highlights[start+loc[1]] = 0
+				highlights[start+endEnd] = 0
 			}
-			h.highlightEmptyRegion(highlights, start+loc[1], canMatchEnd, lineNum, sliceStart(line, loc[1]), statesOnly)
+			h.highlightEmptyRegion(highlights, start+endEnd, canMatchEnd, lineNum, rest, statesOnly, restMask)
 			return highlights
 		}
 		if !statesOnly {
-			highlights[start+loc[1]] = curRegion.parent.group
+			highlights[start+endEnd] = curRegion.parent.group
 		}
-		h.highlightRegion(highlights, start+loc[1], canMatchEnd, lineNum, sliceStart(line, loc[1]), curRegion.parent, statesOnly)
+		h.highlightRegion(highlights, start+endEnd, canMatchEnd, lineNum, rest, curRegion.parent, statesOnly, restMask)
 		return highlights
 	}
 
@@ -206,8 +314,13 @@ func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchE
 	return highlights
 }
 
-func (h *Highlighter) highlightEmptyRegion(highlights LineMatch, start int, canMatchEnd bool, lineNum int, line []byte, statesOnly bool) LineMatch {
-	lineLen := CharacterCount(line)
+func (h *Highlighter) highlightEmptyRegion(highlights LineMatch, start int, canMatchEnd bool, lineNum int, line []byte, statesOnly bool, lm lineMask) LineMatch {
+	var lineLen int
+	if lm.isASCII {
+		lineLen = len(line)
+	} else {
+		lineLen = CharacterCount(line)
+	}
 	if lineLen == 0 {
 		if canMatchEnd {
 			h.lastRegion = nil
@@ -216,22 +329,22 @@ func (h *Highlighter) highlightEmptyRegion(highlights LineMatch, start int, canM
 	}
 
 	var firstRegion *region
-	firstLoc := []int{lineLen, 0}
+	firstStart, firstEnd := lineLen, 0
 	for _, r := range h.Def.rules.regions {
-		loc := findIndex(r.start, r.skip, line)
-		if loc != nil {
-			if loc[0] < firstLoc[0] {
-				firstLoc = loc
-				firstRegion = r
-			}
+		ls, le, ok := findIndexFast(r.start, &r.startFilter, r.skip, &r.skipFilter, line, lm, lineLen)
+		if ok && ls < firstStart {
+			firstStart, firstEnd = ls, le
+			firstRegion = r
 		}
 	}
-	if firstRegion != nil && firstLoc[0] != lineLen {
+	if firstRegion != nil && firstStart != lineLen {
 		if !statesOnly {
-			highlights[start+firstLoc[0]] = firstRegion.limitGroup
+			highlights[start+firstStart] = firstRegion.limitGroup
 		}
-		h.highlightEmptyRegion(highlights, start, false, lineNum, sliceEnd(line, firstLoc[0]), statesOnly)
-		h.highlightRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, sliceStart(line, firstLoc[1]), firstRegion, statesOnly)
+		prefix := sliceEndFast(line, firstStart, lm.isASCII)
+		rest := sliceStartFast(line, firstEnd, lm.isASCII)
+		h.highlightEmptyRegion(highlights, start, false, lineNum, prefix, statesOnly, computeLineMask(prefix))
+		h.highlightRegion(highlights, start+firstEnd, canMatchEnd, lineNum, rest, firstRegion, statesOnly, computeLineMask(rest))
 		return highlights
 	}
 
@@ -243,20 +356,19 @@ func (h *Highlighter) highlightEmptyRegion(highlights LineMatch, start int, canM
 		return highlights
 	}
 
-	fullHighlights := make([]Group, len(line))
+	fullHighlights := h.scratchGroups(lineLen)
+	clear(fullHighlights)
 	for _, p := range h.Def.rules.patterns {
-		matches := findAllIndex(p.regex, line)
+		matches := findAllIndexFast(p.regex, &p.filter, line, lm)
 		for _, m := range matches {
 			for i := m[0]; i < m[1]; i++ {
 				fullHighlights[i] = p.group
 			}
 		}
 	}
-	for i, h := range fullHighlights {
-		if i == 0 || h != fullHighlights[i-1] {
-			// if _, ok := highlights[start+i]; !ok {
-			highlights[start+i] = h
-			// }
+	for i, g := range fullHighlights {
+		if i == 0 || g != fullHighlights[i-1] {
+			highlights[start+i] = g
 		}
 	}
 
@@ -273,16 +385,17 @@ func (h *Highlighter) highlightEmptyRegion(highlights LineMatch, start int, canM
 // text with minor changes made
 func (h *Highlighter) HighlightString(input string) []LineMatch {
 	lines := strings.Split(input, "\n")
-	var lineMatches []LineMatch
+	lineMatches := make([]LineMatch, 0, len(lines))
 
 	for i := 0; i < len(lines); i++ {
 		line := []byte(lines[i])
+		lm := computeLineMask(line)
 		highlights := make(LineMatch)
 
 		if i == 0 || h.lastRegion == nil {
-			lineMatches = append(lineMatches, h.highlightEmptyRegion(highlights, 0, true, i, line, false))
+			lineMatches = append(lineMatches, h.highlightEmptyRegion(highlights, 0, true, i, line, false, lm))
 		} else {
-			lineMatches = append(lineMatches, h.highlightRegion(highlights, 0, true, i, line, h.lastRegion, false))
+			lineMatches = append(lineMatches, h.highlightRegion(highlights, 0, true, i, line, h.lastRegion, false, lm))
 		}
 	}
 
@@ -302,12 +415,12 @@ func (h *Highlighter) HighlightStates(input LineStates) {
 		}
 
 		line := input.LineBytes(i)
-		// highlights := make(LineMatch)
+		lm := computeLineMask(line)
 
 		if i == 0 || h.lastRegion == nil {
-			h.highlightEmptyRegion(nil, 0, true, i, line, true)
+			h.highlightEmptyRegion(nil, 0, true, i, line, true, lm)
 		} else {
-			h.highlightRegion(nil, 0, true, i, line, h.lastRegion, true)
+			h.highlightRegion(nil, 0, true, i, line, h.lastRegion, true, lm)
 		}
 
 		curState := h.lastRegion
@@ -324,25 +437,140 @@ func (h *Highlighter) HighlightMatches(input LineStates, startline, endline int)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	for i := startline; i <= endline; i++ {
-		input.Lock()
-		if i >= input.LinesNum() {
+	if endline < startline {
+		return
+	}
+	count := endline - startline + 1
+	workers := runtime.GOMAXPROCS(0)
+	if count < 128 || workers <= 1 {
+		for i := startline; i <= endline; i++ {
+			input.Lock()
+			if i >= input.LinesNum() {
+				input.Unlock()
+				break
+			}
+
+			line := input.LineBytes(i)
+			lm := computeLineMask(line)
+			highlights := make(LineMatch)
+
+			var match LineMatch
+			if i == 0 || input.State(i-1) == nil {
+				match = h.highlightEmptyRegion(highlights, 0, true, i, line, false, lm)
+			} else {
+				match = h.highlightRegion(highlights, 0, true, i, line, input.State(i-1), false, lm)
+			}
+
+			input.SetMatch(i, match)
 			input.Unlock()
+		}
+		return
+	}
+
+	// Parallel batched highlighting for large ranges (e.g. initial file load).
+	// Snapshot line bytes and entering states under lock so workers never race
+	// with concurrent buffer edits on the main goroutine.
+	const batchSize = 512
+	type lineJob struct {
+		lineNum   int
+		prevState State
+		startOff  int
+		endOff    int
+	}
+	jobs := make([]lineJob, 0, batchSize)
+	matches := make([]LineMatch, 0, batchSize)
+	var arena []byte
+
+	for batchStart := startline; batchStart <= endline; batchStart += batchSize {
+		batchEnd := batchStart + batchSize - 1
+		if batchEnd > endline {
+			batchEnd = endline
+		}
+		jobs = jobs[:0]
+		arena = arena[:0]
+
+		input.Lock()
+		nLines := input.LinesNum()
+		if batchEnd >= nLines {
+			batchEnd = nLines - 1
+		}
+		for i := batchStart; i <= batchEnd; i++ {
+			lb := input.LineBytes(i)
+			sOff := len(arena)
+			arena = append(arena, lb...)
+			var prev State
+			if i > 0 {
+				prev = input.State(i - 1)
+			}
+			jobs = append(jobs, lineJob{
+				lineNum:   i,
+				prevState: prev,
+				startOff:  sOff,
+				endOff:    len(arena),
+			})
+		}
+		input.Unlock()
+
+		nJobs := len(jobs)
+		if nJobs == 0 {
 			break
 		}
-
-		line := input.LineBytes(i)
-		highlights := make(LineMatch)
-
-		var match LineMatch
-		if i == 0 || input.State(i-1) == nil {
-			match = h.highlightEmptyRegion(highlights, 0, true, i, line, false)
+		if cap(matches) < nJobs {
+			matches = make([]LineMatch, nJobs)
 		} else {
-			match = h.highlightRegion(highlights, 0, true, i, line, input.State(i-1), false)
+			matches = matches[:nJobs]
 		}
 
-		input.SetMatch(i, match)
+		nWorkers := workers
+		if nWorkers > nJobs/32 {
+			nWorkers = nJobs / 32
+		}
+		if nWorkers < 1 {
+			nWorkers = 1
+		}
+
+		var wg sync.WaitGroup
+		chunk := (nJobs + nWorkers - 1) / nWorkers
+		for w := 0; w < nWorkers; w++ {
+			lo := w * chunk
+			if lo >= nJobs {
+				break
+			}
+			hi := lo + chunk
+			if hi > nJobs {
+				hi = nJobs
+			}
+			wg.Add(1)
+			go func(lo, hi int) {
+				defer wg.Done()
+				wh := Highlighter{Def: h.Def}
+				for idx := lo; idx < hi; idx++ {
+					j := jobs[idx]
+					line := arena[j.startOff:j.endOff]
+					lm := computeLineMask(line)
+					hl := make(LineMatch)
+					if j.lineNum == 0 || j.prevState == nil {
+						matches[idx] = wh.highlightEmptyRegion(hl, 0, true, j.lineNum, line, false, lm)
+					} else {
+						matches[idx] = wh.highlightRegion(hl, 0, true, j.lineNum, line, j.prevState, false, lm)
+					}
+				}
+			}(lo, hi)
+		}
+		wg.Wait()
+
+		input.Lock()
+		nLines = input.LinesNum()
+		for idx, j := range jobs {
+			if j.lineNum < nLines {
+				input.SetMatch(j.lineNum, matches[idx])
+			}
+		}
 		input.Unlock()
+
+		if batchEnd >= nLines-1 {
+			break
+		}
 	}
 }
 
@@ -352,8 +580,6 @@ func (h *Highlighter) HighlightMatches(input LineStates, startline, endline int)
 func (h *Highlighter) ReHighlightStates(input LineStates, startline int) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-
-	// lines := input.LineData()
 
 	h.lastRegion = nil
 	if startline > 0 {
@@ -371,13 +597,12 @@ func (h *Highlighter) ReHighlightStates(input LineStates, startline int) int {
 		}
 
 		line := input.LineBytes(i)
-		// highlights := make(LineMatch)
+		lm := computeLineMask(line)
 
-		// var match LineMatch
 		if i == 0 || h.lastRegion == nil {
-			h.highlightEmptyRegion(nil, 0, true, i, line, true)
+			h.highlightEmptyRegion(nil, 0, true, i, line, true, lm)
 		} else {
-			h.highlightRegion(nil, 0, true, i, line, h.lastRegion, true)
+			h.highlightRegion(nil, 0, true, i, line, h.lastRegion, true, lm)
 		}
 		curState := h.lastRegion
 		lastState := input.State(i)
@@ -405,6 +630,7 @@ func (h *Highlighter) ReHighlightLine(input LineStates, lineN int) {
 	defer input.Unlock()
 
 	line := input.LineBytes(lineN)
+	lm := computeLineMask(line)
 	highlights := make(LineMatch)
 
 	h.lastRegion = nil
@@ -414,9 +640,9 @@ func (h *Highlighter) ReHighlightLine(input LineStates, lineN int) {
 
 	var match LineMatch
 	if lineN == 0 || h.lastRegion == nil {
-		match = h.highlightEmptyRegion(highlights, 0, true, lineN, line, false)
+		match = h.highlightEmptyRegion(highlights, 0, true, lineN, line, false, lm)
 	} else {
-		match = h.highlightRegion(highlights, 0, true, lineN, line, h.lastRegion, false)
+		match = h.highlightRegion(highlights, 0, true, lineN, line, h.lastRegion, false, lm)
 	}
 	curState := h.lastRegion
 

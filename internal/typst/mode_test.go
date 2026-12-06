@@ -321,6 +321,52 @@ func TestUnicodeCombiningMarksAndEmojiColumns(t *testing.T) {
 	}
 }
 
+func TestAdvanceLineStateMatchesScanLine(t *testing.T) {
+	corpus := []string{
+		"Plain ASCII markup line with no delimiters",
+		"Inline $alpha + beta$ and \\$escaped\\$ dollar",
+		"$ multiline math opener with \"string \\\"$quote\\\"\"",
+		"continuation of math // comment $ not closing",
+		"closing math $ back to markup",
+		"raw `` empty and `inline $not math$` and ```typst",
+		"inside fenced raw $ /* // #let",
+		"``` closing fence",
+		"/* nested /* block */ comment",
+		"closing outer comment */ #let x = (1 + 2",
+		"continued code paren ) ; markup https://typst.app/docs // real comment",
+		"#if a { b } else { c } #sym.arrow.r[content [nested] ]",
+		"Unicode cafe\u0301 \\é and emoji \U0001f680 $a + b$",
+	}
+	prevStates := []LineState{
+		{},
+		{InMath: true},
+		{InRaw: true, RawFenceLen: 1},
+		{InRaw: true, RawFenceLen: 3},
+		{CommentDepth: 1},
+		{CommentDepth: 2},
+		{CodeDepth: 1},
+		{CodeDepth: 2},
+	}
+	for _, prev := range prevStates {
+		for _, s := range corpus {
+			line := []byte(s)
+			ctx := newScanCtx(prev, true)
+			scanLine(&ctx, line, true, -1)
+			want := LineState{
+				InMath:       ctx.inMath,
+				InRaw:        ctx.inRaw,
+				RawFenceLen:  ctx.rawFenceLen,
+				CommentDepth: ctx.commentDepth,
+				CodeDepth:    ctx.codeDepth,
+			}
+			got := AdvanceLineState(prev, line)
+			if got != want {
+				t.Errorf("AdvanceLineState(%+v, %q) = %+v, want %+v", prev, s, got, want)
+			}
+		}
+	}
+}
+
 func BenchmarkDetectModeAt20kLines(b *testing.B) {
 	lines := make(SliceSource, 20000)
 	for i := range lines {
